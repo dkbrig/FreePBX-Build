@@ -1,0 +1,661 @@
+# SIP2SIP and SIP Thor — Deployment and Recovery Runbook
+
+**Baseline:** December 7, 2026 (initial deployment documented December 4)  
+**Production:** Site A (`sip`), FreePBX 17.0.33.4 / Asterisk 22.12.0  
+**Platform:** Ubuntu 26.04 LTS  
+**Scope:** Standard SIP2SIP trunk and inbound custom SIP domain; Site B test configuration.
+
+## 1. Architecture and design
+
+Site A operates behind OPNsense without inbound Internet port forwarding. It initiates outbound TLS registrations to SIP Thor. The working deployment receives calls through the provider's registration-associated signaling path and uses NAT-compatible media settings. TLS protects signaling, not necessarily RTP; media encryption is not enabled on the standard trunk.
+
+| Identity | Role | Management | Transport |
+|---|---|---|---|
+| 2233529733@sip2sip.info | Inbound and outbound | FreePBX GUI | TLS |
+| dbrig@chilimac.org | Inbound only | Asterisk custom files | TLS |
+| 2233586405@sip2sip.info | Site B testing | Native Asterisk | UDP |
+
+```mermaid
+flowchart TD
+ A[External SIP caller] --> P[SIP Thor proxy]
+ B[Site B test caller] --> P
+ P --> S[Site A standard endpoint]
+ P --> C[Site A custom endpoint]
+ C --> D[from-chilimac-custom: dbrig]
+ D --> E[from-pstn-e164-us: 2233529733]
+ S --> E
+ E --> F[FreePBX inbound route: sip2sip]
+ F --> G[8003 Office]
+```
+
+Site B and the intersite IAX/WireGuard connection are not required for production SIP Thor operation. The custom identity is a separate account, not a SIP alias of the numeric account. The shared destination is implemented locally in the dialplan.
+
+## 2. Prerequisites
+
+- Operational FreePBX 17 / Asterisk 22 with PJSIP and TLS support.
+- Working DNS resolution, outbound provider connectivity, stateful firewall and NAT.
+- Access to Hurricane Electric DNS and SIP Thor provisioning.
+- Separate SIP credentials for each account; recover them from secure storage or reset them. No passwords are included here.
+- Existing TLS certificate and private key for `sip.chilimac.org`.
+- Back up FreePBX and `/etc/asterisk` before changes. Preserve file ownership and permissions, especially authentication files and private keys.
+
+## 3. Provider provisioning
+
+### 3.1 Standard SIP2SIP account
+
+Provider: https://sip2sip.info/  
+Account registration: https://mdns.sipthor.net/register_sip_account.phtml
+
+Use the existing account or create a replacement if necessary. A replacement may receive a different numeric identity; update every reference to the old number accordingly.
+
+| Field | Value |
+|---|---|
+| SIP address | sip:2233529733@sip2sip.info |
+| Username | 2233529733 |
+| Realm | sip2sip.info |
+| Outbound proxy | proxy.sipthor.net |
+| XCAP root | https://xcap.sipthor.net/xcap-root |
+| Timezone | America/Chicago |
+| No-answer timeout | 35 seconds |
+| Reject anonymous | No |
+| Email missed calls | Yes |
+| Late forking | No |
+| Provider voicemail | Disabled |
+| IP access list | 0.0.0.0/0 |
+
+### 3.2 SIP Thor custom domain
+
+Administrative portal: https://mdns.sipthor.net/provisioning_mdns.phtml?service=customers
+
+Use the existing SIP Thor owner account. Under the SIP provisioning section, select the SIP domains view and verify that `chilimac.org` is assigned to the owner. If recreating, add the SIP domain to the appropriate owner, then add the SIP account under the SIP accounts view. The exact new-owner onboarding procedure has not been independently verified.
+
+**Important:** The top-level Domains page is for domain registration/transfer and showed zero domains. This is expected for this deployment. The SIP domains view separately showed `chilimac.org` provisioned. Do not transfer the domain or move DNS hosting to SIP Thor.
+
+Observed SIP domain settings: certificate, private key and match IP addresses blank; Match SIP Domain `*`; Verify cert and Require cert unchecked. These are provider-side settings, distinct from Asterisk TLS settings. No private key needs to be uploaded to SIP Thor to reproduce the observed configuration.
+
+| Field | Value |
+|---|---|
+| SIP address | sip:dbrig@chilimac.org |
+| Username | dbrig |
+| Realm | chilimac.org |
+| Display name | Chili Mac |
+| Outbound proxy | proxy.sipthor.net |
+| XCAP root | https://xcap.sipthor.net/xcap-root |
+| Capacity (observed) | 2 |
+| Timezone | America/Chicago |
+| No-answer timeout | 35 seconds |
+| Reject anonymous / missed-call email / late forking | No / No / No |
+| Provider voicemail | Disabled |
+| IP access list | 0.0.0.0/0 |
+
+The account settings are the observed baseline, not a recommendation to weaken access controls. The administrative password appeared in an earlier screenshot; rotate it and keep the replacement outside this runbook.
+
+## 4. Hurricane Electric DNS
+
+Manage the existing `chilimac.org` zone at https://dns.he.net/. Preserve unrelated DNS records. Add or verify these records (zone-file notation):
+
+```dns
+; SIP service discovery — NAPTR
+chilimac.org. 3600 IN NAPTR 10 100 "s" "SIPS+D2T" "" _sips._tcp.chilimac.org.
+chilimac.org. 3600 IN NAPTR 20 100 "s" "SIP+D2T" "" _sip._tcp.chilimac.org.
+chilimac.org. 3600 IN NAPTR 30 100 "s" "SIP+D2U" "" _sip._udp.chilimac.org.
+; SIP over TLS, TCP and UDP
+_sips._tcp.chilimac.org. 3600 IN SRV 100 100 5061 proxy.sipthor.net.
+_sip._tcp.chilimac.org. 3600 IN SRV 100 100 5060 proxy.sipthor.net.
+_sip._udp.chilimac.org. 3600 IN SRV 100 100 5060 proxy.sipthor.net.
+
+; Optional MSRP over TLS
+_msrps._tcp.chilimac.org. 3600 IN SRV 0 0 2855 msrprelay.sipthor.net.
+
+; Optional STUN
+_stun._udp.chilimac.org. 3600 IN SRV 0 0 3478 stun1.sipthor.net.
+_stun._udp.chilimac.org. 3600 IN SRV 0 0 3478 stun2.sipthor.net.
+
+; Optional XCAP
+xcap.chilimac.org. 3600 IN TXT "https://xcap.sipthor.net/xcap-root/"
+```
+
+NAPTR order expresses TLS preference for clients that honor DNS service discovery; it does not prohibit UDP or TCP. The SRV records point to the provider, not the home PBX. No public A record pointing at the PBX is required for this SIP service discovery design.
+
+### 4.1 Optional service discovery
+
+The owner supplied the additional MSRP, STUN and XCAP records on December 7. They are retained for completeness but are not dependencies of the current voice-only PBX. The [SIP2SIP settings documentation](https://sip2sip.info/settings/) describes these services for its own domain; the custom-domain records above are the owner's corresponding DNS inventory, not a separately verified provider requirement.
+
+| Service | Purpose | Current use |
+|---|---|---|
+| MSRP relay | NAT traversal for session-based instant messaging | Not used |
+| STUN | NAT mapping discovery, including ICE use | Not used; custom endpoint ice_support=false |
+| XCAP | SIMPLE presence lists and authorization rules | Not used |
+
+Publishing discovery records does not activate these services on the PBX or open local firewall ports. Keep the existing NAT settings; do not enable STUN or ICE merely because the records exist. The provider documentation recommends avoiding unnecessary client NAT traversal settings. The optional records have not been independently queried or tested.
+
+### 4.2 DNS verification
+
+```bash
+dig +noall +answer chilimac.org NAPTR
+for service in _sip._udp _sip._tcp _sips._tcp; do
+    dig +noall +answer "$service.chilimac.org" SRV
+done
+dig +noall +answer _msrps._tcp.chilimac.org SRV
+dig +noall +answer _stun._udp.chilimac.org SRV
+dig +noall +answer xcap.chilimac.org TXT
+dig +noall +answer proxy.sipthor.net A
+dig +noall +answer proxy.sipthor.net AAAA
+```
+
+Observed proxy IPv4 addresses on December 4: 37.58.58.217, 212.95.45.179, 174.142.205.46; TTL 60 seconds; no AAAA answer in supplied output. These are diagnostic observations only. Do not configure them as fixed destinations or permanent allowlists. DNS-derived identify matches may need a reload to refresh; do not assume they track every TTL change automatically.
+
+## 5. Site A TLS transport
+
+Configure the FreePBX Asterisk SIP Settings PJSIP TLS transport. Preserve unrelated transports and existing local networks. Observed effective settings:
+
+| Setting | Value |
+|---|---|
+| Transport ID | 0.0.0.0-tls |
+| Bind | 0.0.0.0:5061 |
+| Method | tlsv1_2 |
+| CA bundle | /etc/ssl/certs/ca-certificates.crt |
+| Certificate | /etc/asterisk/keys/sip.chilimac.org.crt |
+| Private key | /etc/asterisk/keys/sip.chilimac.org.key |
+| Verify server | Yes |
+| Verify client / require client cert | No / No |
+| External signaling and media address | Site A public NAT address (observed 104.183.253.92) |
+| Local networks | 192.168.48.0/24, 172.16.0.0/12, 10.0.0.0/8 |
+| COS / TOS | 3 / 96 |
+| Allow reload | No |
+
+The certificate is managed separately through the existing OPNsense ACME / Let's Encrypt deployment. Restore that automation or securely install a valid certificate and matching key before starting TLS. The public IP is a baseline observation; use the actual current NAT address when rebuilding.
+
+Add the following to `/etc/asterisk/pjsip.transports_custom_post.conf` (merge, do not overwrite unrelated settings):
+
+```ini
+[0.0.0.0-tls](+)
+allow_wildcard_certs=yes
+```
+
+This allows matching wildcard server certificates without disabling server verification. Transport changes require a controlled Asterisk restart in this configuration (`allow_reload=false`).
+
+```bash
+fwconsole restart
+asterisk -rx 'pjsip show transport 0.0.0.0-tls'
+```
+
+## 6. Standard SIP2SIP trunk (FreePBX GUI)
+
+Connectivity > Trunks > Add PJSIP Trunk. Reproduce the following settings, then Submit and Apply Config.
+
+### 6.1 General
+
+| Field | Value |
+|---|---|
+| Trunk name | sip2sip.info |
+| Hide CallerID | No |
+| Outbound CallerID | 2233529733 |
+| CID options | Allow Any CID |
+| Maximum channels | Blank |
+| Dial options | System (T) |
+| Continue if busy / Disable trunk / Monitor failures | No / No / No |
+
+### 6.2 PJSIP General
+
+| Field | Value |
+|---|---|
+| Username | 2233529733 |
+| Auth username | Blank |
+| Secret | Actual SIP account password |
+| Authentication | Outbound |
+| Registration | Send |
+| Language | Default |
+| SIP server | sip2sip.info |
+| SIP server port | 5060 |
+| Context | from-pstn-e164-us |
+| Transport | 0.0.0.0-tls |
+
+The GUI server port is 5060 as observed, but generated server URI has no explicit port and the selected transport is TLS. Preserve the working combination rather than inferring a UDP connection from the GUI port.
+
+### 6.3 PJSIP Advanced and codecs
+
+| Field | Value |
+|---|---|
+| DTMF | Auto |
+| Send Line in Registration / Send Connected Line | Yes / Yes |
+| Permanent Auth Rejection / Allow Unauthenticated | No / No |
+| Forbidden / Fatal / General retry | 30 / 30 / 60 seconds |
+| Expiration / Max retries | 3600 / 10000 |
+| Qualify frequency | 60 |
+| Outbound proxy | `sip:proxy.sipthor.net\;lr` |
+| User = Phone | No |
+| Contact user | 2233529733 |
+| From domain / From user | Blank / Blank |
+| Client URI | sip:2233529733@sip2sip.info |
+| Server URI | sip:sip2sip.info |
+| Media address / AOR / Match (Permit) | Blank |
+| AOR contact | sip:sip2sip.info |
+| Support Path / T.38 / Fax detect | No / No / No |
+| Trust RPID/PAI / Send RPID/PAI / Private CID | No / No / No |
+| Match inbound authentication | Default |
+| Inband progress / Direct media / Rewrite contact | No / No / No |
+| RTP symmetric / Force rport | Yes / Yes |
+| Media encryption | None |
+| Message context | Blank |
+| Codecs (ordered) | g722, ulaw, alaw |
+
+### 6.4 Generated configuration reference
+
+Do not manually edit FreePBX-generated files. Compare the generated objects with the baseline below.
+
+`pjsip.endpoint.conf`:
+
+```ini
+[sip2sip.info]
+type=endpoint
+transport=0.0.0.0-tls
+context=from-pstn-e164-us
+disallow=all
+allow=g722,ulaw,alaw
+aors=sip2sip.info
+send_connected_line=yes
+rtp_keepalive=0
+language=en
+outbound_proxy=sip:proxy.sipthor.net\;lr
+outbound_auth=sip2sip.info
+contact_user=2233529733
+user_eq_phone=no
+t38_udptl=no
+t38_udptl_ec=none
+fax_detect=no
+trust_id_inbound=no
+t38_udptl_nat=no
+direct_media=no
+rtp_symmetric=yes
+dtmf_mode=auto
+```
+
+`pjsip.aor.conf`:
+
+```ini
+[sip2sip.info]
+type=aor
+qualify_frequency=60
+contact=sip:sip2sip.info
+outbound_proxy=sip:proxy.sipthor.net\;lr
+```
+
+`pjsip.registration.conf`:
+
+```ini
+[sip2sip.info]
+type=registration
+transport=0.0.0.0-tls
+outbound_auth=sip2sip.info
+retry_interval=60
+fatal_retry_interval=30
+forbidden_retry_interval=30
+max_retries=10000
+expiration=3600
+auth_rejection_permanent=no
+line=yes
+endpoint=sip2sip.info
+contact_user=2233529733
+server_uri=sip:sip2sip.info
+client_uri=sip:2233529733@sip2sip.info
+outbound_proxy=sip:proxy.sipthor.net\;lr
+```
+
+`pjsip.identify.conf`:
+
+```ini
+[sip2sip.info]
+type=identify
+endpoint=sip2sip.info
+match=sip2sip.info
+```
+
+FreePBX generates the authentication object using the GUI credentials. The identify object uses `match=sip2sip.info` rather than hardcoded IP addresses. Asterisk defaults to `srv_lookups=yes`, satisfying the SIP2SIP DNS SRV lookup requirement without an explicit configuration entry. The effective value (`srv_lookups=true`) was confirmed using `pjsip show identify sip2sip.info`. The IP addresses displayed by the CLI are obtained through DNS resolution and are not manually configured. DNS-based identification does not guarantee continuous refresh according to DNS TTLs; if SIP Thor changes its infrastructure addresses, the identify object may need to be reloaded to resolve the updated addresses.
+
+## 7. Custom SIP identity (native PJSIP)
+
+Merge these sections into the existing custom files under `/etc/asterisk`. Do not replace unrelated content. The endpoint is inbound-only by design; outbound registration still needs authentication.
+
+### 7.1 AOR — pjsip.aor_custom.conf
+
+```ini
+[sip2sip-chilimac-aor]
+type=aor
+contact=sip:sip2sip.info
+qualify_frequency=60
+outbound_proxy=sip:proxy.sipthor.net\;lr
+```
+
+The contact intentionally remains `sip:sip2sip.info`. The outbound proxy is now explicitly configured on the AOR so OPTIONS qualification follows the provider proxy path, consistent with the standard trunk.
+
+### 7.2 Endpoint — pjsip.endpoint_custom.conf
+
+```ini
+[sip2sip-chilimac]
+type=endpoint
+transport=0.0.0.0-tls
+context=from-chilimac-custom
+disallow=all
+allow=g722,ulaw,alaw
+aors=sip2sip-chilimac-aor
+from_user=dbrig
+from_domain=chilimac.org
+outbound_proxy=sip:proxy.sipthor.net\;lr
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+dtmf_mode=rfc4733
+send_connected_line=yes
+```
+
+Endpoint outbound_auth and contact_user are intentionally omitted; registration handles authentication and contact identity. No outbound route uses this endpoint. Codec ordering now matches the standard trunk; actual negotiated codec depends on SDP negotiation.
+
+### 7.3 Registration — pjsip.registration_custom.conf
+
+```ini
+[sip2sip-chilimac-reg]
+type=registration
+transport=0.0.0.0-tls
+outbound_auth=sip2sip-chilimac-auth
+server_uri=sip:chilimac.org
+client_uri=sip:dbrig@chilimac.org
+outbound_proxy=sip:proxy.sipthor.net\;lr
+contact_user=dbrig
+expiration=3600
+retry_interval=60
+forbidden_retry_interval=30
+fatal_retry_interval=30
+auth_rejection_permanent=no
+line=yes
+max_retries=10000
+endpoint=sip2sip-chilimac
+```
+
+### 7.4 Authentication — pjsip.auth_custom.conf
+
+```ini
+[sip2sip-chilimac-auth]
+type=auth
+auth_type=userpass
+username=dbrig
+password=REPLACE_WITH_ACTUAL_SIP_PASSWORD
+```
+
+The short authentication username is intentional. The full URI belongs in client_uri. The authentication object resides in its own custom file, not the registration file. The custom registration now explicitly sets `max_retries=10000`, matching the standard trunk. At the general retry interval of 60 seconds this represents about 6.94 days of retries; actual recovery behavior depends on failure type and applicable retry interval.
+
+### 7.5 Endpoint identification
+
+No active identify object is configured for the custom endpoint. `line=yes` adds a registration-associated line parameter to Contact; when the provider returns that parameter on an incoming request, Asterisk can associate it with the registration's endpoint. This is the working mechanism used to distinguish the two accounts even when they share provider IPs. It is endpoint identification, not independent caller authentication.
+
+The earlier custom identify object matching 108.163.134.186 remains commented out in `pjsip.identify_custom.conf` and is not active. Do not recreate it. Overlapping IP identify objects would risk ambiguous endpoint selection.
+
+### 7.6 Custom inbound dialplan — extensions_custom.conf
+
+```ini
+[from-chilimac-custom]
+exten => dbrig,1,NoOp(Incoming SIP Thor call for dbrig)
+ same => n,Goto(from-pstn-e164-us,2233529733,1)
+```
+
+Only the intended URI user is mapped. Do not route external calls into `from-internal` or add a broad wildcard that grants access to outbound dialing.
+
+### 7.7 Include verification and reload
+
+FreePBX generated files and custom include chains must load the custom objects. Check the actual include hierarchy, not just the top-level pjsip.conf:
+
+```bash
+cd /etc/asterisk
+grep -n '^#include' pjsip.conf pjsip.*.conf
+fwconsole reload
+asterisk -rx 'pjsip show registration sip2sip-chilimac-reg'
+asterisk -rx 'pjsip show endpoint sip2sip-chilimac'
+asterisk -rx 'pjsip show aor sip2sip-chilimac-aor'
+asterisk -rx 'dialplan show from-chilimac-custom'
+```
+
+The top-level baseline includes pjsip_custom.conf, generated transport/endpoint/AOR/auth/registration/identify files, their custom_post counterparts, and pjsip_custom_post.conf. The active custom objects were verified at runtime. Do not duplicate include directives merely because the custom files are not listed directly in the top-level file.
+
+## 8. FreePBX call routing
+
+### 8.1 Inbound route
+
+Connectivity > Inbound Routes:
+
+| Field | Value |
+|---|---|
+| Description | sip2sip |
+| DID | 2233529733 |
+| CallerID | ANY |
+| CID priority | No |
+| Alert info / Ringer override | None / None |
+| CID name prefix | Blank |
+| Music on hold | Default |
+| Destination | Extensions > 8003 Office |
+
+The standard endpoint enters `from-pstn-e164-us` directly. The custom endpoint first maps `dbrig` to the numeric DID. Both proceed through `from-pstn` and the generated DID route to `from-did-direct,8003,1`. The observed generated context was `ext-did-0002`; its numeric suffix may change after recreation. Do not hardcode it.
+
+### 8.2 Outbound route
+
+Connectivity > Outbound Routes:
+
+| Field | Value |
+|---|---|
+| Route name | to_sip2sip |
+| Route CID / Password | Blank |
+| Override extension | No |
+| Route type | Neither Emergency nor Intra-Company |
+| Music on hold | default |
+| Timezone / Time group | System / Permanent Route |
+| Trunk sequence | sip2sip.info only |
+| Congestion | Normal Congestion |
+
+Dial patterns (no prepend, prefix or CID restriction):
+
+| Match pattern | Purpose |
+|---|---|
+| 223NXXXXXX | Numeric SIP2SIP accounts |
+| 3333 | Provider media test |
+| 4444 | Provider echo test |
+
+Ensure this route precedes broader overlapping outbound routes where necessary. Exact relative route order was not supplied. The custom SIP identity is not an outbound trunk.
+
+## 9. Site B — optional test platform
+
+Site B (`sip5`) uses manually managed Asterisk PJSIP configuration. The following is the supplied original account configuration, excluding the historical disable comment. That comment did not actually disable the uncommented objects. Use an existing UDP transport named `transport-udp` or adapt to the local transport name. This is an outbound test endpoint; no inbound context or identify object was supplied.
+
+```ini
+[sip2sip.info]
+type = auth
+auth_type = userpass
+username = 2233586405
+password = REPLACE_WITH_SITE_B_SIP_PASSWORD
+
+[sip2sip.info]
+type = aor
+contact = sip:sip2sip.info
+outbound_proxy=sip:proxy.sipthor.net\;lr
+
+[sip2sip.info]
+type = endpoint
+transport = transport-udp
+disallow = all
+allow = ulaw,alaw,g722
+dtmf_mode = auto
+aors = sip2sip.info
+outbound_auth = sip2sip.info
+from_user = 2233586405
+contact_user= 2233586405
+from_domain = sip2sip.info
+direct_media = no
+rtp_symmetric = yes
+force_rport = yes
+rewrite_contact = yes
+outbound_proxy=sip:proxy.sipthor.net\;lr
+
+[sip2sip.info]
+type=registration
+transport=transport-udp
+outbound_auth=sip2sip.info
+retry_interval=60
+fatal_retry_interval=30
+forbidden_retry_interval=30
+max_retries=10000
+expiration=3600
+auth_rejection_permanent=no
+line=yes
+endpoint=sip2sip.info
+contact_user=2233586405
+server_uri=sip:sip2sip.info
+client_uri=sip:2233586405@sip2sip.info
+outbound_proxy=sip:proxy.sipthor.net\;lr
+```
+
+Add to the existing `[internal]` context in Site B `extensions.conf`:
+
+```ini
+exten => 6831,1,Dial(PJSIP/2233529733@sip2sip.info)
+exten => 6832,1,NoOp(Calling dbrig@chilimac.org via SIP Thor)
+ same => n,Dial(PJSIP/sip2sip.info/sip:dbrig@chilimac.org,60)
+ same => n,NoOp(Dial status: ${DIALSTATUS})
+ same => n,Hangup()
+```
+
+6831 uses endpoint/AOR-based dialing; 6832 explicitly supplies a destination SIP URI while using the same authenticated endpoint. Do not create a second endpoint just for the custom destination.
+
+```bash
+asterisk -rx 'pjsip reload'
+asterisk -rx 'dialplan reload'
+asterisk -rx 'pjsip show registrations'
+asterisk -rx 'dialplan show 6831@internal'
+asterisk -rx 'dialplan show 6832@internal'
+```
+
+## 10. Acceptance testing
+
+### 10.1 Site A baseline checks
+
+```bash
+asterisk -rx 'core show version'
+fwconsole --version
+asterisk -rx 'pjsip show transports'
+asterisk -rx 'pjsip show registrations'
+asterisk -rx 'pjsip show endpoints'
+asterisk -rx 'pjsip show identifies'
+asterisk -rx 'pjsip show contacts'
+asterisk -rx 'pjsip show registration sip2sip.info'
+asterisk -rx 'pjsip show registration sip2sip-chilimac-reg'
+asterisk -rx 'pjsip show identify sip2sip.info'
+asterisk -rx 'dialplan show 2233529733@from-pstn-e164-us'
+asterisk -rx 'dialplan show 2233529733@from-pstn'
+asterisk -rx 'dialplan show 2233529733@ext-did'
+```
+
+Expected: both SIP registrations Registered; TLS transport bound to 5061; both AOR contacts Avail; only the standard account has an active SIP2SIP identify object. Other existing trunks and extensions should remain operational.
+
+### 10.2 Functional checks
+
+- From a Site A phone, dial 3333 and 4444 to verify outbound provider calls.
+- From Site B, dial 6831; Site A extension 8003 should ring.
+- From Site B, dial 6832; Site A extension 8003 should ring through the custom context.
+- Answer both calls and verify bidirectional audio, hangup and DTMF where applicable.
+- Verify provider Devices pages show the Site A FreePBX user agent with TLS registrations for both identities.
+- Verify the custom account History page shows the Site B caller. Supplied history includes a 27-second call on December 2, 2026.
+- Confirm both registrations recover after a controlled restart and repeat the call tests. Verify firewall configuration still has no inbound port forwards for this service.
+
+The supplied December 4 runtime output confirms both accounts Registered and both contacts Avail. The user reports the deployment functional. The history and runtime evidence do not independently prove every acceptance test above was performed; use the checklist on rebuild.
+
+### 10.3 December 7 production runtime validation
+
+After the December 6 custom configuration refinements, the supplied December 7 CLI output confirmed:
+
+| Check | Observed result |
+|---|---|
+| Standard and custom SIP2SIP registrations | Registered |
+| All PJSIP registrations | 3 of 3 Registered |
+| All PJSIP contacts | 9 of 9 Avail |
+| Custom registration | max_retries=10000, expiration=3600, retry_interval=60, fatal/forbidden retry=30 |
+| Registration association | line=true, endpoint=sip2sip-chilimac |
+| Custom AOR | outbound_proxy=sip:proxy.sipthor.net;lr, qualify_frequency=60, qualify_timeout=3 seconds |
+| Custom endpoint | (g722\|ulaw\|alaw), from-chilimac-custom, TLS on 5061 |
+| NAT/media settings | direct_media=false, rtp_symmetric=true, rewrite_contact=true, force_rport=true |
+| Standard AOR OPTIONS RTT | 149.610 ms |
+| Custom AOR OPTIONS RTT | 568.818 ms |
+
+Both SIP2SIP contacts were available. The higher custom AOR RTT is a single observation within the three-second qualification timeout, not RTP latency or evidence of a fault. No further tuning is indicated by this snapshot. 
+
+### 10.4 December 7 end-to-end acceptance
+
+The owner subsequently confirmed successful end-to-end calling, including making and receiving calls involving both `2233529733@sip2sip.info` and `sip:dbrig@chilimac.org`. Runtime and functional calling acceptance are complete based on the supplied CLI evidence and owner confirmation. The exact originating endpoint/account for outbound calls involving the custom URI was not specified; this does not establish outbound authentication using the custom identity itself. The documented custom endpoint remains inbound-only. Separate DTMF, restart recovery and detailed audio checks were not explicitly reported; retain the checklist for future rebuilds.
+
+## 11. Troubleshooting
+
+| Symptom | Investigation |
+|---|---|
+| Registration rejected | Check username, realm, secret, client/server URI and proxy; distinguish initial digest challenge from final rejection. |
+| TLS verification fails | Check system time, CA bundle, certificate chain, wildcard matching and actual peer name. Do not disable verification as a routine fix. |
+| Custom calls hit standard endpoint | Inspect REGISTER Contact and inbound INVITE for the line parameter; verify registration endpoint association and absence of overlapping custom identify objects. |
+| Registration works but phone does not ring | Verify Request-URI user, custom context, numeric DID mapping and FreePBX inbound destination. |
+| Endpoint unavailable | Inspect OPTIONS qualification, DNS, proxy reachability and firewall state. Qualification alone does not prove call success. |
+| One-way audio | Inspect SDP addresses, RTP traffic, NAT state and symmetric RTP; keep direct media disabled. |
+| Provider addresses change | Recheck DNS and runtime identify matches; reload if needed and retest. Do not replace hostname matching with historical IPs. |
+| Site B cannot dial | Confirm endpoint exists and registration works; use the explicit URI syntax for 6832. |
+| Custom registration stops retrying | Check registration state and logs; effective max_retries is now 10000. Investigate the failure type, retry exhaustion and provider connectivity before taking corrective action. |
+
+Temporary signaling trace:
+
+```bash
+asterisk -rvvv
+```
+
+At the CLI:
+
+```text
+pjsip set logger on
+```
+
+Place one test call, inspect REGISTER/INVITE, responses, Contact/line, selected endpoint and dialplan execution. Then:
+
+```text
+pjsip set logger off
+```
+
+SIP traces can expose account identifiers, network addresses and authentication material. Redact before sharing. A 401 or 407 challenge followed by successful authenticated signaling is normal; a persistent rejection is not.
+
+## 12. Recovery, maintenance and rollback
+
+1. Restore the base FreePBX/Asterisk platform, TLS certificate deployment and local network settings.
+2. Restore or verify SIP Thor accounts and Hurricane Electric DNS records.
+3. Restore FreePBX GUI-managed trunk and routes from backup or recreate through the GUI.
+4. Merge the custom AOR, endpoint, registration, authentication, transport override and dialplan sections into their persistent files.
+5. Restore credentials securely and preserve ownership and permissions.
+6. Apply configuration; restart during a maintenance window if TLS transport settings changed.
+7. Execute acceptance tests before declaring recovery complete.
+
+For rollback, restore previous custom files and FreePBX settings, reload, and restart only if transport changes require it. If custom domain provisioning must be removed, remove its registration and routing without disturbing the numeric account. Avoid deleting unrelated SIP objects or DNS records.
+
+Back up FreePBX database/configuration, custom files, DNS record inventory and provider provisioning details. Keep secrets separately protected. Periodically check registrations, certificate expiration, DNS resolution and call behavior. No new inbound firewall exposure should be introduced simply to troubleshoot a failed registration.
+
+## 13. Baseline limitations and design history
+
+- December 6–7 refinements: explicit custom AOR proxy, aligned codecs and retry limit, and confirmed separate authentication file. Runtime validation and owner-confirmed end-to-end calling passed December 7. Optional DNS service records documented. The hybrid management model is retained. Automated registration monitoring is deferred by owner choice; manual CLI checks and native registration retries remain the operational approach.
+
+- Earlier UDP experiments on Site A are superseded by the final TLS configuration.
+- Earlier fixed-IP custom identify configuration is retired; standard hostname-derived identify remains active.
+- The unrelated `sip-endpoint-services` configuration is deliberately excluded.
+- No custom domain outbound calling is implemented.
+- Exact provider onboarding for a brand-new administrative account, full OPNsense rule/NAT configuration, complete TLS certificate automation and Site B base transport definition are outside the supplied configuration scope. Restore these from their own operational documentation where needed.
+- The original Site B comment dated November 9 said disable for now, but the supplied objects are active syntax. Treat Site B as optional; disable the actual registration/configuration if testing is no longer needed.
+- This runbook records the supplied working baseline, not a live audit or a newly executed deployment. No production changes were made in preparing it.
+
+## 14. References
+
+- SIP2SIP: https://sip2sip.info/
+- SIP2SIP settings (service discovery, presence, MSRP and STUN): https://sip2sip.info/settings/
+- SIP2SIP help: https://sip2sip.info/help/
+- SIP Thor provisioning: https://mdns.sipthor.net/provisioning_mdns.phtml?service=customers
+- SIP Thor domain registration view: https://mdns.sipthor.net/dns_zone.phtml?zType_form=domains
+- Hurricane Electric DNS: https://dns.he.net/
+- Asterisk documentation: https://docs.asterisk.org/
+- Source baseline: supplied provider and FreePBX screenshots, DNS output, native PJSIP files, Asterisk runtime output and Site B dialplan/configuration.
